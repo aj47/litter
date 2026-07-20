@@ -183,7 +183,8 @@ diff --git a/codex-rs/core/src/realtime_conversation.rs b/codex-rs/core/src/real
 @@ -1067,6 +1100,11 @@ fn realtime_api_key(
      ))
  }
- 
+-
++
 +fn realtime_webrtc_api_provider() -> CodexResult<ApiProvider> {
 +    ModelProviderInfo::create_openai_provider(/*base_url*/ None)
 +        .to_api_provider(Some(AuthMode::ApiKey))
@@ -205,7 +206,8 @@ diff --git a/codex-rs/core/src/realtime_conversation_tests.rs b/codex-rs/core/sr
  use codex_protocol::protocol::RealtimeHandoffRequested;
  use codex_protocol::protocol::RealtimeTranscriptEntry;
  use pretty_assertions::assert_eq;
- 
+-
++
 +#[test]
 +fn webrtc_api_key_fallback_uses_public_openai_endpoint() {
 +    let provider = realtime_webrtc_api_provider().expect("public realtime API provider");
