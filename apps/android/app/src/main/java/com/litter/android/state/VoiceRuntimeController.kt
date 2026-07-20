@@ -25,6 +25,7 @@ import uniffi.codex_mobile_client.AppFinalizeRealtimeHandoffRequest
 import uniffi.codex_mobile_client.AppResolveRealtimeHandoffRequest
 import uniffi.codex_mobile_client.AppStartRealtimeSessionRequest
 import uniffi.codex_mobile_client.AppStopRealtimeSessionRequest
+import uniffi.codex_mobile_client.AppVoiceSessionPhase
 import uniffi.codex_mobile_client.generativeUiDynamicToolSpecs
 import java.util.UUID
 
@@ -41,6 +42,7 @@ class VoiceRuntimeController {
         private const val LOCAL_SERVER_ID = "local"
         private const val VOICE_PREFS_NAME = "litter.voice"
         private const val PERSISTED_LOCAL_VOICE_THREAD_ID_KEY = "litter.voice.local.thread_id"
+        private const val PERSISTED_VOICE_THREAD_ID_PREFIX = "litter.voice.server.thread_id."
     }
 
     // ── State ────────────────────────────────────────────────────────────────
@@ -53,6 +55,9 @@ class VoiceRuntimeController {
 
     private val _activeSession = MutableStateFlow<VoiceSessionState?>(null)
     val activeVoiceSession: StateFlow<VoiceSessionState?> = _activeSession.asStateFlow()
+
+    private val _lastStartError = MutableStateFlow<String?>(null)
+    val lastStartError: StateFlow<String?> = _lastStartError.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var sessionJob: Job? = null
@@ -68,19 +73,36 @@ class VoiceRuntimeController {
         appModel: AppModel,
         cwd: String,
         model: String? = null,
-    ): ThreadKey? = ensurePinnedLocalVoiceThread(appModel, cwd = cwd, model = model)
+    ): ThreadKey? {
+        _lastStartError.value = null
+        val serverId = ensureLocalServerConnected(appModel) ?: return null
+        return ensurePinnedVoiceThread(appModel, serverId, cwd = cwd, model = model)
+    }
+
+    suspend fun preparePinnedVoiceThread(
+        appModel: AppModel,
+        serverId: String,
+        cwd: String,
+        model: String? = null,
+    ): ThreadKey? {
+        _lastStartError.value = null
+        val server = appModel.snapshot.value?.servers?.firstOrNull { it.serverId == serverId }
+        if (server?.isConnected != true) {
+            _lastStartError.value = "The selected Codex server is not connected."
+            return null
+        }
+        return ensurePinnedVoiceThread(appModel, serverId, cwd = cwd, model = model)
+    }
 
     suspend fun startPinnedLocalVoiceCall(
         appModel: AppModel, cwd: String, model: String? = null, effort: String? = null,
     ): ThreadKey? {
         val threadKey = preparePinnedLocalVoiceThread(appModel, cwd = cwd, model = model) ?: return null
-        startRealtimeSession(appModel, threadKey)
-        return threadKey
+        return if (startRealtimeSession(appModel, threadKey)) threadKey else null
     }
 
-    suspend fun startVoiceOnThread(appModel: AppModel, key: ThreadKey) {
+    suspend fun startVoiceOnThread(appModel: AppModel, key: ThreadKey): Boolean =
         startRealtimeSession(appModel, key)
-    }
 
     suspend fun stopActiveVoiceSession(appModel: AppModel) {
         val session = _activeSession.value ?: return
@@ -137,23 +159,29 @@ class VoiceRuntimeController {
         startRealtimeSession(appModel, threadKey)
     }
 
-    private suspend fun startRealtimeSession(appModel: AppModel, threadKey: ThreadKey) {
+    private suspend fun startRealtimeSession(appModel: AppModel, threadKey: ThreadKey): Boolean {
+        _lastStartError.value = null
+
         // Check RECORD_AUDIO permission before anything else
         val hasPermission = android.content.pm.PackageManager.PERMISSION_GRANTED ==
             appModel.appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
         if (!hasPermission) {
-            android.util.Log.e("VoiceRuntime", "RECORD_AUDIO permission not granted, cannot start voice session")
-            return
+            val message = "Microphone permission is required for realtime voice."
+            _lastStartError.value = message
+            android.util.Log.e("VoiceRuntime", message)
+            return false
         }
 
         val resolvedThreadKey = appModel.ensureThreadLoaded(threadKey) ?: threadKey
         val hasKnownThread = appModel.snapshot.value?.threads?.any { it.key == resolvedThreadKey } == true
         if (!hasKnownThread) {
+            val message = "This conversation is no longer available. Reopen it and try voice again."
+            _lastStartError.value = message
             android.util.Log.w(
                 "VoiceRuntime",
-                "Refusing to start realtime for missing thread ${resolvedThreadKey.serverId}/${resolvedThreadKey.threadId}",
+                "$message Missing thread: ${resolvedThreadKey.serverId}/${resolvedThreadKey.threadId}",
             )
-            return
+            return false
         }
 
         android.util.Log.i(
@@ -164,7 +192,7 @@ class VoiceRuntimeController {
             val active = _activeSession.value
             if (active?.threadKey == resolvedThreadKey && sessionJob?.isActive == true) {
                 android.util.Log.i("VoiceRuntime", "Realtime session already starting/active for ${resolvedThreadKey.threadId}")
-                return
+                return true
             }
             if (sessionJob?.isActive == true || active != null) {
                 cleanup()
@@ -213,7 +241,8 @@ class VoiceRuntimeController {
                     "Racing start detected; another peer connection already claimed — aborting this attempt",
                 )
                 session.stop()
-                return
+                _lastStartError.value = "Another realtime voice session is already starting."
+                return false
             }
             val offerSdp = session.start()
 
@@ -232,21 +261,25 @@ class VoiceRuntimeController {
             )
             android.util.Log.i("VoiceRuntime", "threadRealtimeStart succeeded, creating HandoffManager")
             handoffManager = HandoffManager.create(resolvedThreadKey.serverId)
+            _lastStartError.value = null
+            return true
         } catch (e: Exception) {
+            _lastStartError.value = userFacingVoiceError(e)
             android.util.Log.e("VoiceRuntime", "startRealtimeSession failed", e)
             cleanup()
+            return false
         }
     }
 
-    private suspend fun ensurePinnedLocalVoiceThread(
+    private suspend fun ensurePinnedVoiceThread(
         appModel: AppModel,
+        serverId: String,
         cwd: String,
         model: String? = null,
     ): ThreadKey? {
-        val serverId = ensureLocalServerConnected(appModel) ?: return null
         val launchConfig = appModel.launchState.launchConfig(modelOverride = model)
 
-        persistedLocalVoiceThreadId(appModel)?.let { storedThreadId ->
+        persistedVoiceThreadId(appModel, serverId)?.let { storedThreadId ->
             val key = ThreadKey(serverId = serverId, threadId = storedThreadId)
             val knownThread = appModel.snapshot.value?.let { snapshot ->
                 snapshot.threads.any { it.key == key } || snapshot.sessionSummaries.any { it.key == key }
@@ -260,12 +293,12 @@ class VoiceRuntimeController {
             val loadedKey = appModel.ensureThreadLoaded(key)
             if (loadedKey != null) {
                 appModel.store.setActiveThread(loadedKey)
-                setPersistedLocalVoiceThreadId(appModel, loadedKey.threadId)
+                setPersistedVoiceThreadId(appModel, serverId, loadedKey.threadId)
                 appModel.refreshSnapshot()
                 return loadedKey
             }
 
-            setPersistedLocalVoiceThreadId(appModel, null)
+            setPersistedVoiceThreadId(appModel, serverId, null)
         }
 
         return try {
@@ -280,10 +313,12 @@ class VoiceRuntimeController {
                 PinnedThreadKey(serverId = key.serverId, threadId = key.threadId),
             )
             appModel.store.setActiveThread(key)
-            setPersistedLocalVoiceThreadId(appModel, key.threadId)
+            setPersistedVoiceThreadId(appModel, serverId, key.threadId)
             appModel.refreshSnapshot()
             key
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            _lastStartError.value = userFacingVoiceError(e, "Could not create a local voice conversation.")
+            android.util.Log.e("VoiceRuntime", "Failed to prepare pinned local voice thread", e)
             null
         }
     }
@@ -301,7 +336,9 @@ class VoiceRuntimeController {
             appModel.restoreStoredLocalAuthState(serverId)
             appModel.refreshSnapshot()
             serverId
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            _lastStartError.value = userFacingVoiceError(e, "Could not connect to the local Codex server.")
+            android.util.Log.e("VoiceRuntime", "Failed to connect local server for voice", e)
             null
         }
     }
@@ -348,6 +385,7 @@ class VoiceRuntimeController {
                     session.applyAnswer(update.notification.sdp)
                     android.util.Log.i("VoiceRuntime", "Applied WebRTC answer SDP")
                 } catch (e: Exception) {
+                    _lastStartError.value = userFacingVoiceError(e, "Could not connect realtime audio.")
                     android.util.Log.e("VoiceRuntime", "Failed to apply answer SDP", e)
                     cleanupForThread(active.threadKey)
                 }
@@ -357,6 +395,13 @@ class VoiceRuntimeController {
                 // After a lagged resync we may have missed events — refresh snapshot so UI stays consistent.
                 if (_activeSession.value != null) {
                     appModel.refreshSnapshot()
+                    val voiceSession = appModel.snapshot.value?.voiceSession
+                    android.util.Log.i(
+                        "VoiceRuntime",
+                        "FullResync voice: active=${voiceSession?.activeThread != null} " +
+                            "phase=${voiceSession?.phase} error=${voiceSession?.lastError}",
+                    )
+                    reconcileVoiceFailureFromSnapshot(appModel)
                 }
             }
 
@@ -366,6 +411,7 @@ class VoiceRuntimeController {
                     "VoiceRuntime",
                     "VoiceSessionChanged: active=${voiceSession?.activeThread != null} phase=${voiceSession?.phase} error=${voiceSession?.lastError}",
                 )
+                reconcileVoiceFailureFromSnapshot(appModel)
             }
 
             is AppStoreUpdateRecord.RealtimeHandoffRequested -> {
@@ -384,6 +430,10 @@ class VoiceRuntimeController {
                     "RealtimeError thread=${update.key.threadId} message=${update.notification.message}",
                 )
                 if (!update.notification.message.contains("active response in progress", ignoreCase = true)) {
+                    _lastStartError.value = userFacingVoiceError(
+                        update.notification.message,
+                        "The realtime voice session failed.",
+                    )
                     cleanupForThread(update.key)
                 }
             }
@@ -407,6 +457,25 @@ class VoiceRuntimeController {
         for (action in actions) {
             dispatchHandoffAction(appModel, action)
         }
+    }
+
+    private fun reconcileVoiceFailureFromSnapshot(appModel: AppModel) {
+        val active = _activeSession.value ?: return
+        val voiceSession = appModel.snapshot.value?.voiceSession ?: return
+        if (voiceSession.phase != AppVoiceSessionPhase.ERROR) {
+            return
+        }
+        // A start failure can arrive before the server publishes an active thread.
+        // In that case the error still belongs to the only in-flight WebRTC session.
+        if (voiceSession.activeThread != null && voiceSession.activeThread != active.threadKey) {
+            return
+        }
+
+        _lastStartError.value = userFacingVoiceError(
+            voiceSession.lastError,
+            "The realtime voice session failed.",
+        )
+        cleanupForThread(active.threadKey)
     }
 
     private suspend fun dispatchHandoffAction(appModel: AppModel, action: uniffi.codex_mobile_client.HandoffAction) {
@@ -546,23 +615,43 @@ class VoiceRuntimeController {
     )
 
     private fun persistedLocalVoiceThreadId(appModel: AppModel): String? {
+        return persistedVoiceThreadId(appModel, LOCAL_SERVER_ID)
+    }
+
+    private fun persistedVoiceThreadId(appModel: AppModel, serverId: String): String? {
         val stored = voicePrefs(appModel)
-            .getString(PERSISTED_LOCAL_VOICE_THREAD_ID_KEY, null)
+            .getString(persistedVoiceThreadKey(serverId), null)
             ?.trim()
             .orEmpty()
         return stored.ifEmpty { null }
     }
 
     private fun setPersistedLocalVoiceThreadId(appModel: AppModel, threadId: String?) {
+        setPersistedVoiceThreadId(appModel, LOCAL_SERVER_ID, threadId)
+    }
+
+    private fun setPersistedVoiceThreadId(
+        appModel: AppModel,
+        serverId: String,
+        threadId: String?,
+    ) {
         val trimmed = threadId?.trim().orEmpty()
         val editor = voicePrefs(appModel).edit()
+        val key = persistedVoiceThreadKey(serverId)
         if (trimmed.isEmpty()) {
-            editor.remove(PERSISTED_LOCAL_VOICE_THREAD_ID_KEY)
+            editor.remove(key)
         } else {
-            editor.putString(PERSISTED_LOCAL_VOICE_THREAD_ID_KEY, trimmed)
+            editor.putString(key, trimmed)
         }
         editor.apply()
     }
+
+    private fun persistedVoiceThreadKey(serverId: String): String =
+        if (serverId == LOCAL_SERVER_ID) {
+            PERSISTED_LOCAL_VOICE_THREAD_ID_KEY
+        } else {
+            PERSISTED_VOICE_THREAD_ID_PREFIX + serverId
+        }
 
     private fun voicePrefs(appModel: AppModel) =
         appModel.appContext.getSharedPreferences(VOICE_PREFS_NAME, Context.MODE_PRIVATE)
@@ -625,5 +714,27 @@ class VoiceRuntimeController {
             }
         }
         _activeSession.value = null
+    }
+}
+
+internal fun userFacingVoiceError(
+    error: Throwable,
+    fallback: String = "Could not start realtime voice.",
+): String = userFacingVoiceError(error.localizedMessage, fallback)
+
+internal fun userFacingVoiceError(
+    rawMessage: String?,
+    fallback: String = "Could not start realtime voice.",
+): String {
+    val message = rawMessage?.trim().orEmpty()
+    return when {
+        message.contains("does not support realtime conversation", ignoreCase = true) ->
+            "Realtime voice is disabled on this server. Enable it on the host and restart Codex."
+
+        message.contains("AVAS realtime calls require realtime v1", ignoreCase = true) ->
+            "This server's ChatGPT connection requires realtime v1. Update the host voice configuration and restart Codex."
+
+        message.isNotEmpty() -> message
+        else -> fallback
     }
 }

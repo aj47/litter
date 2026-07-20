@@ -51,6 +51,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            projectPropOrEnv("LITTER_DEBUG_APPLICATION_ID_SUFFIX")?.let { suffix ->
+                applicationIdSuffix = if (suffix.startsWith(".")) suffix else ".$suffix"
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

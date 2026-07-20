@@ -339,6 +339,10 @@ impl MobileClient {
             started_at.elapsed().as_millis()
         );
         self.app_store.note_server_direct_request_success(server_id);
+        let mut value = value;
+        if wire_method == "model/list" {
+            normalize_model_list_reasoning_efforts(&mut value);
+        }
         let (parsed, legacy_permission_profile) =
             deserialize_typed_response_with_legacy_flag(&value);
         if legacy_permission_profile {
@@ -435,6 +439,76 @@ impl MobileClient {
             crate::ffi::shared::shared_runtime().spawn(future);
         }
     }
+}
+
+/// Keep model discovery usable when a newer Codex server advertises a
+/// reasoning effort that this mobile client's pinned protocol does not know
+/// yet. The model response is otherwise valid, so map unknown effort labels
+/// to the strongest effort understood by the client rather than dropping the
+/// entire runtime's model list.
+fn normalize_model_list_reasoning_efforts(value: &mut serde_json::Value) {
+    let Some(models) = value
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+
+    for model in models {
+        let Some(model_object) = model.as_object_mut() else {
+            continue;
+        };
+
+        for key in ["defaultReasoningEffort"] {
+            if let Some(serde_json::Value::String(effort)) = model_object.get_mut(key) {
+                normalize_unknown_reasoning_effort(effort);
+            }
+        }
+
+        let Some(options) = model_object
+            .get_mut("supportedReasoningEfforts")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+
+        for option in options.iter_mut() {
+            if let Some(serde_json::Value::String(effort)) = option
+                .as_object_mut()
+                .and_then(|object| object.get_mut("reasoningEffort"))
+            {
+                normalize_unknown_reasoning_effort(effort);
+            }
+        }
+
+        // If both the newer label and the local label were advertised, the
+        // normalization above can produce duplicate chips in the picker.
+        let mut seen = std::collections::HashSet::new();
+        options.retain(|option| {
+            match option
+                .get("reasoningEffort")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some(effort) => seen.insert(effort.to_string()),
+                None => true,
+            }
+        });
+    }
+}
+
+fn normalize_unknown_reasoning_effort(effort: &mut String) {
+    if matches!(
+        effort.as_str(),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        return;
+    }
+    tracing::warn!(
+        advertised_effort = effort.as_str(),
+        fallback_effort = "max",
+        "unknown model reasoning effort; using strongest supported mobile effort"
+    );
+    *effort = "max".to_string();
 }
 
 fn deserialize_typed_response<R>(value: &serde_json::Value) -> Result<R, serde_json::Error>
@@ -1235,6 +1309,35 @@ mod tests {
     use serde::Deserialize;
     use serde::de::Error as _;
     use serde_json::json;
+
+    #[test]
+    fn model_list_unknown_reasoning_effort_falls_back_without_dropping_models() {
+        let mut payload = json!({
+            "data": [{
+                "defaultReasoningEffort": "ultra",
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "high", "description": "High" },
+                    { "reasoningEffort": "ultra", "description": "Ultra" },
+                    { "reasoningEffort": "max", "description": "Max" }
+                ]
+            }]
+        });
+
+        normalize_model_list_reasoning_efforts(&mut payload);
+
+        assert_eq!(payload["data"][0]["defaultReasoningEffort"], "max");
+        assert_eq!(
+            payload["data"][0]["supportedReasoningEfforts"]
+                .as_array()
+                .expect("reasoning efforts should remain an array")
+                .len(),
+            2,
+        );
+        assert_eq!(
+            payload["data"][0]["supportedReasoningEfforts"][1]["reasoningEffort"],
+            "max",
+        );
+    }
 
     #[test]
     fn suspicious_relative_path_entries_reports_relative_values_in_known_path_fields() {

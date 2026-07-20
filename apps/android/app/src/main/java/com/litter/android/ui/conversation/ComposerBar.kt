@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1002,7 +1003,15 @@ fun ComposerBar(
                                 isAvailable = true,
                                 onStart = {
                                     scope.launch {
-                                        voiceController.startVoiceOnThread(appModel, threadKey)
+                                        val started = voiceController.startVoiceOnThread(appModel, threadKey)
+                                        if (!started) {
+                                            Toast.makeText(
+                                                context,
+                                                voiceController.lastStartError.value
+                                                    ?: "Could not start realtime voice.",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
                                     }
                                 },
                                 onStop = {

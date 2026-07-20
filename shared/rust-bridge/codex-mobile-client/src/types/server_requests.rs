@@ -79,10 +79,7 @@ pub(crate) fn reasoning_effort_into_upstream(value: ReasoningEffort) -> CoreReas
         ReasoningEffort::Medium => CoreReasoningEffort::Medium,
         ReasoningEffort::High => CoreReasoningEffort::High,
         ReasoningEffort::XHigh => CoreReasoningEffort::XHigh,
-        // The committed codex submodule does not expose a Max effort. Keep the
-        // mobile value for runtime-specific UI, but degrade to the strongest
-        // upstream effort available for Codex requests.
-        ReasoningEffort::Max => CoreReasoningEffort::XHigh,
+        ReasoningEffort::Max => CoreReasoningEffort::Max,
     }
 }
 
@@ -896,6 +893,7 @@ impl TryFrom<AppStartRealtimeSessionRequest> for upstream::ThreadRealtimeStartPa
                 .unwrap_or(crate::types::models::AppRealtimeOutputModality::Audio)
                 .into(),
             transport: value.transport.map(Into::into),
+            version: None,
             voice: value.voice.map(Into::into),
             client_controlled_handoff: value.client_controlled_handoff,
             dynamic_tools: value

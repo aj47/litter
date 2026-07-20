@@ -519,7 +519,7 @@ pub(super) fn core_reasoning_effort_from_mobile(
         crate::types::ReasoningEffort::XHigh => {
             codex_protocol::openai_models::ReasoningEffort::XHigh
         }
-        crate::types::ReasoningEffort::Max => codex_protocol::openai_models::ReasoningEffort::XHigh,
+        crate::types::ReasoningEffort::Max => codex_protocol::openai_models::ReasoningEffort::Max,
     }
 }
 

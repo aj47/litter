@@ -147,17 +147,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        // Best-effort graceful shutdown of the iroh endpoint before the
-        // Activity is fully destroyed. `runBlocking` keeps the close
-        // handshake bounded so we don't ANR if the network stack is
-        // unresponsive; `withTimeoutOrNull` caps it.
-        appModel?.let { model ->
-            kotlinx.coroutines.runBlocking {
-                kotlinx.coroutines.withTimeoutOrNull(2_500) {
-                    model.client.shutdownAlleycatEndpoint()
-                }
-            }
-        }
+        // AppModel and its Rust MobileClient outlive this Activity. Android
+        // may destroy and recreate MainActivity while keeping the process
+        // alive, so closing the process-wide Alleycat endpoint here would
+        // leave the shared client holding a permanently closed endpoint.
+        // Process teardown will release the endpoint with the singleton.
         appModel?.stop()
         super.onDestroy()
     }

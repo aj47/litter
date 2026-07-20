@@ -42,6 +42,20 @@ where
         .map_err(|error| ClientError::Serialization(error.to_string()))
 }
 
+fn realtime_version_for_account(
+    account: Option<&types::Account>,
+) -> Option<codex_protocol::protocol::RealtimeConversationVersion> {
+    match account {
+        Some(types::Account::Chatgpt { .. }) => {
+            Some(codex_protocol::protocol::RealtimeConversationVersion::V1)
+        }
+        Some(types::Account::ApiKey) => {
+            Some(codex_protocol::protocol::RealtimeConversationVersion::V2)
+        }
+        None => None,
+    }
+}
+
 macro_rules! req {
     ($server_id:expr, $variant:ident, $params:expr) => {
         upstream::ClientRequest::$variant {
@@ -897,7 +911,13 @@ impl AppClient {
     ) -> Result<(), ClientError> {
         blocking_async!(self.rt, self.inner, |c| {
             let thread_id = params.thread_id.clone();
-            let params = convert_params::<_, upstream::ThreadRealtimeStartParams>(params)?;
+            let mut params = convert_params::<_, upstream::ThreadRealtimeStartParams>(params)?;
+            params.version = c
+                .app_store
+                .snapshot()
+                .servers
+                .get(&server_id)
+                .and_then(|server| realtime_version_for_account(server.account.as_ref()));
             let response: Result<upstream::ThreadRealtimeStartResponse, ClientError> = rpc(
                 c.as_ref(),
                 &server_id,
@@ -2996,8 +3016,8 @@ mod tests {
     use super::{
         ImageViewSource, append_cached_models_for_failed_runtimes, append_missing_amp_mode_models,
         choose_saved_app_update_server_id, image_read_command, is_mobile_hidden_skill,
-        normalize_model_info_for_runtime, normalized_image_path, runtime_exposes_model_choices,
-        splice_generative_ui_preamble,
+        normalize_model_info_for_runtime, normalized_image_path, realtime_version_for_account,
+        runtime_exposes_model_choices, splice_generative_ui_preamble,
     };
     use crate::store::snapshot::ServerTransportDiagnostics;
     use crate::store::{AppSnapshot, ServerHealthSnapshot, ServerSnapshot};
@@ -3005,6 +3025,24 @@ mod tests {
     use crate::types::{AgentRuntimeKind, ModelInfo, ReasoningEffort, ReasoningEffortOption};
     use crate::widget_guidelines::GENERATIVE_UI_PREAMBLE;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn realtime_protocol_version_follows_server_auth() {
+        use codex_protocol::protocol::RealtimeConversationVersion;
+
+        assert_eq!(
+            realtime_version_for_account(Some(&crate::types::Account::Chatgpt {
+                email: "test@example.com".to_string(),
+                plan_type: crate::types::PlanType::Plus,
+            })),
+            Some(RealtimeConversationVersion::V1),
+        );
+        assert_eq!(
+            realtime_version_for_account(Some(&crate::types::Account::ApiKey)),
+            Some(RealtimeConversationVersion::V2),
+        );
+        assert_eq!(realtime_version_for_account(None), None);
+    }
 
     fn show_widget_spec() -> AppDynamicToolSpec {
         AppDynamicToolSpec {

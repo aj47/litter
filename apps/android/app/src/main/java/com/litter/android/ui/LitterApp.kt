@@ -1,7 +1,12 @@
 package com.litter.android.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +26,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import com.litter.android.state.AppModel
 import com.litter.android.state.LocalAccountLoginRequiredException
 import com.litter.android.state.NetworkDiscovery
@@ -40,6 +46,7 @@ import com.litter.android.ui.home.HomeDashboardSupport
 import com.litter.android.ui.home.ProjectPickerSheet
 import com.litter.android.ui.pets.PetOverlayView
 import com.litter.android.state.SavedProjectStore
+import com.litter.android.state.isConnected
 import com.litter.android.ui.settings.AccountSheet
 import com.litter.android.ui.settings.SettingsSheet
 import com.litter.android.ui.settings.SettingsStartDestination
@@ -183,6 +190,68 @@ fun LitterApp(
         // Network discovery
         val networkDiscovery = remember { NetworkDiscovery(appModel.discovery) }
         val voiceController = remember { VoiceRuntimeController.shared }
+        var pendingRealtimeVoiceStart by remember { mutableStateOf(false) }
+
+        suspend fun openRealtimeVoice() {
+            val launchState = appModel.launchState.snapshot.value
+            val servers = appModel.snapshot.value?.servers.orEmpty()
+            val voiceServer = servers.firstOrNull {
+                it.serverId == selectedServerId && it.isConnected && it.account != null
+            } ?: servers.firstOrNull {
+                !it.isLocal && it.isConnected && it.account != null
+            } ?: servers.firstOrNull {
+                it.isLocal && it.isConnected
+            }
+            val threadKey = voiceServer?.let { server ->
+                voiceController.preparePinnedVoiceThread(
+                appModel = appModel,
+                    serverId = server.serverId,
+                cwd = launchState.currentCwd.ifBlank { "~" },
+                model = launchState.selectedModel.ifBlank { null },
+            )
+            }
+            if (threadKey != null) {
+                navStack = navStack + Route.RealtimeVoice(threadKey)
+            } else {
+                if (voiceServer != null && voiceServer.account == null) {
+                    showAccountForServer = voiceServer.serverId
+                } else {
+                    Toast.makeText(
+                        context,
+                        voiceController.lastStartError.value
+                            ?: "Could not open a realtime voice conversation.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+
+        val micPermissionLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            val shouldStart = pendingRealtimeVoiceStart
+            pendingRealtimeVoiceStart = false
+            if (granted && shouldStart) {
+                scope.launch { openRealtimeVoice() }
+            } else if (!granted && shouldStart) {
+                Toast.makeText(
+                    context,
+                    "Microphone permission is required for realtime voice.",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+
+        fun requestRealtimeVoice() {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                scope.launch { openRealtimeVoice() }
+            } else {
+                pendingRealtimeVoiceStart = true
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
 
         LaunchedEffect(openPetSettingsRequest) {
             if (openPetSettingsRequest <= 0) return@LaunchedEffect
@@ -323,17 +392,7 @@ fun LitterApp(
                             )
                         },
                         onStartVoice = {
-                            scope.launch {
-                                val launchState = appModel.launchState.snapshot.value
-                                val threadKey = voiceController.preparePinnedLocalVoiceThread(
-                                    appModel = appModel,
-                                    cwd = launchState.currentCwd.ifBlank { "~" },
-                                    model = launchState.selectedModel.ifBlank { null },
-                                )
-                                if (threadKey != null) {
-                                    navigate(Route.RealtimeVoice(threadKey))
-                                }
-                            }
+                            requestRealtimeVoice()
                         },
                         onOpenSavedApp = { appId -> navigate(Route.SavedApp(appId)) },
                         onOpenTerminal = if (ExperimentalFeatures.isEnabled(LitterFeature.TERMINAL)) {

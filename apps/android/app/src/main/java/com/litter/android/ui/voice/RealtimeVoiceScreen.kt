@@ -91,6 +91,7 @@ fun RealtimeVoiceScreen(
     val apiKeyStore = remember(context) { OpenAIApiKeyStore(context.applicationContext) }
     val voiceController = remember { VoiceRuntimeController.shared }
     val activeSession by voiceController.activeVoiceSession.collectAsState()
+    val voiceStartError by voiceController.lastStartError.collectAsState()
     val snapshot by appModel.snapshot.collectAsState()
     val scope = rememberCoroutineScope()
     val voiceSession = snapshot?.voiceSession
@@ -164,8 +165,9 @@ fun RealtimeVoiceScreen(
         }
     }
 
-    LaunchedEffect(hasStoredApiKey, hasCheckedAuth, hasMicPermission) {
-        if (hasCheckedAuth && hasStoredApiKey && hasMicPermission && !hasStartedRealtime) {
+    LaunchedEffect(server?.isLocal, hasStoredApiKey, hasCheckedAuth, hasMicPermission) {
+        val hasRequiredAuth = server?.isLocal != true || hasStoredApiKey
+        if (hasCheckedAuth && hasRequiredAuth && hasMicPermission && !hasStartedRealtime) {
             hasStartedRealtime = true
             voiceController.startVoiceOnThread(appModel, threadKey)
         }
@@ -230,7 +232,9 @@ fun RealtimeVoiceScreen(
 
             Spacer(Modifier.weight(1f))
 
-            val footerError = voiceSession?.lastError ?: if (!hasMicPermission) "Microphone permission required" else null
+            val footerError = voiceSession?.lastError
+                ?: voiceStartError
+                ?: if (!hasMicPermission) "Microphone permission required" else null
             if (!footerError.isNullOrBlank()) {
                 Text(
                     text = footerError,

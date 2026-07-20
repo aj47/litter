@@ -29,6 +29,7 @@ const MAX_COALESCED_STREAMING_TEXT_BYTES: usize = 8 * 1024;
 
 #[cfg(test)]
 mod tests {
+    use super::merge_app_update;
     use super::should_preserve_thread_item_update_boundary;
     use super::{AppStoreSubscription, AppStoreSubscriptionState};
     use crate::conversation_uniffi::{
@@ -37,7 +38,9 @@ mod tests {
         HydratedMultiAgentActionData, HydratedMultiAgentStateData,
     };
     use crate::store::{AppStoreReducer, AppStoreUpdateRecord, ThreadStreamingDeltaKind};
-    use crate::types::{AppOperationStatus, AppSubagentStatus, ThreadKey};
+    use crate::types::{
+        AppOperationStatus, AppRealtimeSdpNotification, AppSubagentStatus, ThreadKey,
+    };
     use codex_app_server_protocol as upstream;
     use serde_json::json;
     use std::collections::{HashMap, VecDeque};
@@ -192,6 +195,48 @@ mod tests {
             .expect("next update should succeed");
 
         assert!(matches!(update, AppStoreUpdateRecord::FullResync));
+    }
+
+    #[test]
+    fn full_resync_does_not_swallow_realtime_sdp() {
+        let key = ThreadKey {
+            server_id: "srv".to_string(),
+            thread_id: "thread-1".to_string(),
+        };
+        let mut current = AppStoreUpdateRecord::FullResync;
+        let sdp = AppStoreUpdateRecord::RealtimeSdp {
+            key,
+            notification: AppRealtimeSdpNotification {
+                thread_id: "thread-1".to_string(),
+                sdp: "v=0\r\n".to_string(),
+            },
+        };
+
+        let preserved = merge_app_update(&mut current, sdp)
+            .expect_err("one-shot SDP must remain buffered after a full resync");
+
+        assert!(matches!(preserved, AppStoreUpdateRecord::RealtimeSdp { .. }));
+    }
+
+    #[test]
+    fn refresh_update_does_not_swallow_realtime_error() {
+        let key = ThreadKey {
+            server_id: "srv".to_string(),
+            thread_id: "thread-1".to_string(),
+        };
+        let mut current = AppStoreUpdateRecord::VoiceSessionChanged;
+        let error = AppStoreUpdateRecord::RealtimeError {
+            key,
+            notification: crate::types::AppRealtimeErrorNotification {
+                thread_id: "thread-1".to_string(),
+                message: "specific realtime failure".to_string(),
+            },
+        };
+
+        let preserved = merge_app_update(&mut current, error)
+            .expect_err("realtime error details must remain observable");
+
+        assert!(matches!(preserved, AppStoreUpdateRecord::RealtimeError { .. }));
     }
 
     #[test]
@@ -763,11 +808,19 @@ fn merge_app_update(
     next: AppStoreUpdateRecord,
 ) -> Result<(), AppStoreUpdateRecord> {
     if matches!(current, AppStoreUpdateRecord::FullResync) {
-        return Ok(());
+        return if triggers_snapshot_refresh(&next) {
+            Ok(())
+        } else {
+            Err(next)
+        };
     }
     if matches!(next, AppStoreUpdateRecord::FullResync) {
-        *current = AppStoreUpdateRecord::FullResync;
-        return Ok(());
+        return if triggers_snapshot_refresh(current) {
+            *current = AppStoreUpdateRecord::FullResync;
+            Ok(())
+        } else {
+            Err(next)
+        };
     }
     if triggers_snapshot_refresh(current) && triggers_snapshot_refresh(&next) {
         *current = AppStoreUpdateRecord::FullResync;
@@ -919,8 +972,5 @@ fn triggers_snapshot_refresh(update: &AppStoreUpdateRecord) -> bool {
             | AppStoreUpdateRecord::PendingApprovalsChanged { .. }
             | AppStoreUpdateRecord::PendingUserInputsChanged { .. }
             | AppStoreUpdateRecord::VoiceSessionChanged
-            | AppStoreUpdateRecord::RealtimeStarted { .. }
-            | AppStoreUpdateRecord::RealtimeError { .. }
-            | AppStoreUpdateRecord::RealtimeClosed { .. }
     )
 }
